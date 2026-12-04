@@ -414,31 +414,47 @@ Deno.serve(async (req) => {
     }
 
     const newRows = rows.filter((r) => !existingByExt.has(String(r.external_id)));
+    // Existing rows are updated by their primary key. (An upsert with
+    // onConflict "external_source,external_id" fails: the unique index
+    // events_external_uniq is partial, which ON CONFLICT cannot target.)
     const updateRows = rows
       .filter((r) => existingByExt.has(String(r.external_id)))
-      .map(({ status: _status, ...rest }) => rest);
+      .map(({ status: _status, ...rest }) => ({ id: existingByExt.get(String(rest.external_id))!.id, rest }));
 
     const BATCH = 50;
     let inserted = 0;
     let updated = 0;
     let retired = 0;
+    const dbErrors: string[] = [];
+    const noteError = (msg: string) => {
+      console.error(msg);
+      if (dbErrors.length < 5) dbErrors.push(msg);
+    };
 
     for (let i = 0; i < newRows.length; i += BATCH) {
-      const { error, data } = await supabase
-        .from("events")
-        .upsert(newRows.slice(i, i + BATCH), { onConflict: "external_source,external_id", ignoreDuplicates: true })
-        .select("id");
-      if (error) { console.error("DB insert error:", error.message); continue; }
-      inserted += data?.length ?? 0;
+      const batch = newRows.slice(i, i + BATCH);
+      const { error, data } = await supabase.from("events").insert(batch).select("id");
+      if (!error) { inserted += data?.length ?? 0; continue; }
+      // One bad row (e.g. a duplicate or a trigger rejection) fails the whole
+      // batch, so retry the batch row by row.
+      for (const row of batch) {
+        const { error: rowErr, data: rowData } = await supabase.from("events").insert(row).select("id");
+        if (rowErr) { noteError(`DB insert error (${row.external_id}): ${rowErr.message}`); continue; }
+        inserted += rowData?.length ?? 0;
+      }
     }
 
-    for (let i = 0; i < updateRows.length; i += BATCH) {
-      const { error, data } = await supabase
-        .from("events")
-        .upsert(updateRows.slice(i, i + BATCH), { onConflict: "external_source,external_id" })
-        .select("id");
-      if (error) { console.error("DB update error:", error.message); continue; }
-      updated += data?.length ?? 0;
+    const CONCURRENCY = 10;
+    for (let i = 0; i < updateRows.length; i += CONCURRENCY) {
+      const results = await Promise.all(
+        updateRows.slice(i, i + CONCURRENCY).map(({ id, rest }) =>
+          supabase.from("events").update(rest).eq("id", id).select("id")
+        ),
+      );
+      for (const { error, data } of results) {
+        if (error) { noteError(`DB update error: ${error.message}`); continue; }
+        updated += data?.length ?? 0;
+      }
     }
 
     // 5. Retire upcoming events that Eventfrog no longer lists or has cancelled/hidden
@@ -456,7 +472,7 @@ Deno.serve(async (req) => {
     }
 
     return new Response(
-      JSON.stringify({ ...summary, inserted, updated, retired, retireBlocked: retireAllowed ? null : goneIds.length, fetchComplete }),
+      JSON.stringify({ ...summary, inserted, updated, retired, retireBlocked: retireAllowed ? null : goneIds.length, dbErrors, fetchComplete }),
       { headers: jsonHeaders },
     );
 

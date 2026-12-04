@@ -53,6 +53,9 @@ interface Localized {
 
 interface EfLocation {
   id: string;
+  title?: Localized | string;   // current API (Dec 2026)
+  addressLine?: string;         // current API (Dec 2026)
+  country?: string;
   name?: string;
   street?: string;
   zip?: string;
@@ -74,7 +77,9 @@ interface EfEvent {
   url?: string;
   presaleLink?: string;
   emblemToShow?: { url?: string; copyright?: string; credit?: string } | null;
+  emblemCredits?: string;
   locationIds?: string[];
+  rubricId?: number;
   rubricIds?: number[];
   cancelled?: boolean;
   published?: boolean;
@@ -82,6 +87,9 @@ interface EfEvent {
 }
 
 interface PagedResponse<T> {
+  events?: T[];
+  locations?: T[];
+  totalNumberOfResources?: number;
   data?: T[];
   items?: T[];
   results?: T[];
@@ -119,8 +127,8 @@ function pickDe(v: unknown): string {
 function unpackPage<T>(json: unknown): { items: T[]; total: number } {
   if (Array.isArray(json)) return { items: json as T[], total: (json as T[]).length };
   const r = json as PagedResponse<T>;
-  const items = r.data ?? r.items ?? r.results ?? [];
-  const total = r.total ?? r.totalCount ?? r.count ?? items.length;
+  const items = r.events ?? r.locations ?? r.data ?? r.items ?? r.results ?? [];
+  const total = r.totalNumberOfResources ?? r.total ?? r.totalCount ?? r.count ?? items.length;
   return { items, total };
 }
 
@@ -136,7 +144,8 @@ function fmtOrt(loc: EfLocation | undefined): string {
   if (!loc) return "Zürich";
   const zip  = loc.zip  || "";
   const city = loc.city || "";
-  const addr = [loc.name, loc.street, [zip, city].filter(Boolean).join(" ")]
+  const name = pickDe(loc.title) || loc.name;
+  const addr = [name, loc.addressLine || loc.street, [zip, city].filter(Boolean).join(" ")]
     .filter(Boolean)
     .join(", ");
   return addr || "Zürich";
@@ -160,18 +169,25 @@ async function apiFetch(url: string, apiKey: string): Promise<unknown> {
   return res.json();
 }
 
+// Eventfrog Public API v1 (format as of Dec 2026): rubId (repeatable), from,
+// page/perPage, lat/lng/r. There is no canton filter any more, so we query a
+// radius around Zürich and keep the Kanton-ZH check on the location below.
+const ZH_CENTER = { lat: 47.3769, lng: 8.5417 };
+const ZH_RADIUS_KM = 45;
+
 async function fetchEventPage(
   apiKey: string,
-  rubricId: number,
-  offset: number,
-  limit: number,
+  page: number,
+  perPage: number,
 ): Promise<{ items: EfEvent[]; total: number }> {
   const u = new URL(`${EVENTFROG_BASE}/public/v1/events`);
-  u.searchParams.set("rubricId", String(rubricId));
-  u.searchParams.set("limit", String(limit));
-  u.searchParams.set("offset", String(offset));
-  u.searchParams.set("canton", "ZH");
-  u.searchParams.set("fromDate", new Date().toISOString().slice(0, 10));
+  for (const id of RUBRIC_IDS) u.searchParams.append("rubId", String(id));
+  u.searchParams.set("from", new Date().toISOString().slice(0, 10));
+  u.searchParams.set("lat", String(ZH_CENTER.lat));
+  u.searchParams.set("lng", String(ZH_CENTER.lng));
+  u.searchParams.set("r", String(ZH_RADIUS_KM));
+  u.searchParams.set("page", String(page));
+  u.searchParams.set("perPage", String(perPage));
   return unpackPage<EfEvent>(await apiFetch(u.toString(), apiKey));
 }
 
@@ -179,14 +195,14 @@ async function fetchLocations(apiKey: string, ids: string[]): Promise<Map<string
   const cache = new Map<string, EfLocation>();
   if (!ids.length) return cache;
 
-  // Batch in chunks of 50 to avoid query-string overflow
-  const CHUNK = 50;
+  // The API accepts up to 100 ids per request (repeated `id` parameter)
+  const CHUNK = 100;
   for (let i = 0; i < ids.length; i += CHUNK) {
     const chunk = ids.slice(i, i + CHUNK);
     try {
       const u = new URL(`${EVENTFROG_BASE}/public/v1/locations`);
-      u.searchParams.set("limit", String(CHUNK));
-      for (const id of chunk) u.searchParams.append("ids[]", id);
+      u.searchParams.set("perPage", String(CHUNK));
+      for (const id of chunk) u.searchParams.append("id", id);
       const { items } = unpackPage<EfLocation>(await apiFetch(u.toString(), apiKey));
       for (const loc of items) if (loc.id) cache.set(loc.id, loc);
     } catch (e) {
@@ -220,7 +236,7 @@ Deno.serve(async (req) => {
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
     );
 
-    const LIMIT = 100;
+    const LIMIT = 500;
     const now = new Date();
 
     // 1. Fetch all events from all rubrics (deduplicated by event ID)
@@ -228,35 +244,31 @@ Deno.serve(async (req) => {
     const rubricStats: Record<number, number> = {};
     let totalFetched = 0;
     let fetchComplete = true;
+    const fetchErrors: string[] = [];
 
-    for (const rubricId of RUBRIC_IDS) {
-      let offset = 0;
-      let rubricCount = 0;
-
-      while (true) {
-        let page: { items: EfEvent[]; total: number };
-        try {
-          page = await fetchEventPage(apiKey, rubricId, offset, LIMIT);
-        } catch (err) {
-          console.error(`Rubric ${rubricId} @ offset ${offset}:`, err);
-          fetchComplete = false;
-          break;
-        }
-
-        for (const ev of page.items) {
-          if (ev.id && !eventMap.has(ev.id)) {
-            eventMap.set(ev.id, { ev, rubricId });
-          }
-        }
-
-        rubricCount += page.items.length;
-        totalFetched += page.items.length;
-        offset += page.items.length;
-
-        if (page.items.length < LIMIT || offset >= page.total) break;
+    let page = 1;
+    while (true) {
+      let res: { items: EfEvent[]; total: number };
+      try {
+        res = await fetchEventPage(apiKey, page, LIMIT);
+      } catch (err) {
+        console.error(`Events page ${page}:`, err);
+        fetchErrors.push(`page ${page}: ${String(err)}`);
+        fetchComplete = false;
+        break;
       }
 
-      rubricStats[rubricId] = rubricCount;
+      for (const ev of res.items) {
+        const rubricId = ev.rubricId ?? ev.rubricIds?.[0] ?? 0;
+        if (ev.id && !eventMap.has(String(ev.id))) {
+          eventMap.set(String(ev.id), { ev, rubricId });
+          rubricStats[rubricId] = (rubricStats[rubricId] ?? 0) + 1;
+        }
+      }
+      totalFetched += res.items.length;
+
+      if (res.items.length < LIMIT || totalFetched >= res.total || page >= 50) break;
+      page++;
     }
 
     // 2. Resolve location data
@@ -344,7 +356,7 @@ Deno.serve(async (req) => {
         lng,
         anmelde_link:       ev.presaleLink || ev.url || null,
         kategorie_bild_url: isGenericImage(ev.emblemToShow?.url) ? null : (ev.emblemToShow?.url || null),
-        bild_nachweis:      ev.emblemToShow?.copyright || ev.emblemToShow?.credit || null,
+        bild_nachweis:      ev.emblemCredits || ev.emblemToShow?.copyright || ev.emblemToShow?.credit || null,
         kategorien,
         indoor_outdoor:     inferIndoorOutdoor(fullText),
         event_typ:          CAMP_RX.test(fullText) ? "camp" : "event",
@@ -360,14 +372,8 @@ Deno.serve(async (req) => {
       skippedOutsideZH,
       skippedBlocklist,
       rubrics:         rubricStats,
+      fetchErrors,
     };
-
-    if (dryRun) {
-      return new Response(
-        JSON.stringify({ ...summary, sample: rows.slice(0, 5) }),
-        { headers: jsonHeaders },
-      );
-    }
 
     // 4. Existing rows: new ones are inserted as approved; known ones get refreshed
     //    content but keep their status, so manual admin rejections survive.
@@ -378,6 +384,33 @@ Deno.serve(async (req) => {
     const existingByExt = new Map<string, { id: string; status: string; datum: string | null }>();
     for (const e of existing ?? []) {
       existingByExt.set(String(e.external_id), { id: e.id, status: e.status, datum: e.datum });
+    }
+
+    // Upcoming events that Eventfrog no longer lists or has cancelled/hidden.
+    const todayIso = now.toISOString().slice(0, 10);
+    const upcomingActive = (existing ?? [])
+      .filter((e) => ["approved", "review", "pending"].includes(e.status))
+      .filter((e) => !e.datum || e.datum >= todayIso);
+    const goneIds = upcomingActive
+      .filter((e) => !eventMap.has(String(e.external_id)) || inactiveIds.has(String(e.external_id)))
+      .map((e) => e.id);
+    // Safety: only retire after a complete, non-empty fetch, and never more than
+    // half of the upcoming events at once (an API or query change would
+    // otherwise wipe the whole source, as almost happened in Nov/Dec 2026).
+    const retireAllowed = fetchComplete && totalFetched > 0 &&
+      goneIds.length <= Math.max(20, Math.floor(upcomingActive.length / 2));
+
+    if (dryRun) {
+      return new Response(
+        JSON.stringify({
+          ...summary,
+          wouldInsert: rows.filter((r) => !existingByExt.has(String(r.external_id))).length,
+          wouldRetire: retireAllowed ? goneIds.length : 0,
+          retireBlocked: retireAllowed ? null : goneIds.length,
+          sample: rows.slice(0, 5),
+        }),
+        { headers: jsonHeaders },
+      );
     }
 
     const newRows = rows.filter((r) => !existingByExt.has(String(r.external_id)));
@@ -408,16 +441,9 @@ Deno.serve(async (req) => {
       updated += data?.length ?? 0;
     }
 
-    // 5. Retire upcoming events that Eventfrog no longer lists or has cancelled/hidden.
-    //    Only after a complete fetch, otherwise a failed rubric would hide real events.
-    const todayIso = now.toISOString().slice(0, 10);
-    if (fetchComplete) {
-      const goneIds = (existing ?? [])
-        .filter((e) => ["approved", "review", "pending"].includes(e.status))
-        .filter((e) => !e.datum || e.datum >= todayIso)
-        .filter((e) => !eventMap.has(String(e.external_id)) || inactiveIds.has(String(e.external_id)))
-        .map((e) => e.id);
-
+    // 5. Retire upcoming events that Eventfrog no longer lists or has cancelled/hidden
+    //    (see retireAllowed above for the safety rules).
+    if (retireAllowed) {
       for (let i = 0; i < goneIds.length; i += BATCH) {
         const { error, data } = await supabase
           .from("events")
@@ -430,7 +456,7 @@ Deno.serve(async (req) => {
     }
 
     return new Response(
-      JSON.stringify({ ...summary, inserted, updated, retired, fetchComplete }),
+      JSON.stringify({ ...summary, inserted, updated, retired, retireBlocked: retireAllowed ? null : goneIds.length, fetchComplete }),
       { headers: jsonHeaders },
     );
 
